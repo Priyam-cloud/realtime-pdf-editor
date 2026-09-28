@@ -1,5 +1,3 @@
-# realtime-pdf-editor
-A responsive desktop PDF editor with real-time text editing, high-quality PDF rendering, annotations, and PDF-native saving.
 # Real-Time PDF Editor
 
 A desktop PDF editor built with Python, Tkinter, PyMuPDF, and Pillow.

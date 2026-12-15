@@ -4,6 +4,7 @@ Real-Time PDF Editor
 
 Requirements:   pip install pymupdf pillow
 Run:            python realtime_pdf_editor.py [file.pdf]
+Version:        1.1.0 (see CHANGELOG in README / GitHub releases)
 
 FEATURES
 --------
@@ -44,12 +45,15 @@ from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 from PIL import Image, ImageTk
 
 APP_NAME = "Real-Time PDF Editor"
+__version__ = "1.1.0"
 MIN_ZOOM, MAX_ZOOM = 0.25, 6.0
 MARGIN = 24
 THUMB_W = 150
 MAX_HISTORY = 40
 ASC = 0.92           # ascent ratio used to place added text baselines
 LINE_H = 1.2         # line-height ratio for added text
+APPBG = "#eceff3"    # window background (v1.1 visual refresh)
+ACCENT = "#1677ff"   # selection / highlight accent (matches thumbnails)
 
 BASE14 = {
     ("helv", False, False): "helv", ("helv", True, False): "hebo",
@@ -522,6 +526,50 @@ HINTS = {
 }
 
 
+class ToolTip:
+    """Lightweight hover tooltip for toolbar widgets (v1.1 visual polish)."""
+
+    def __init__(self, widget, text, delay=600):
+        self.widget, self.text, self.delay = widget, text, delay
+        self._job = None
+        self._tip = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+
+    def _hide(self, _e=None):
+        if self._job:
+            try:
+                self.widget.after_cancel(self._job)
+            except Exception:
+                pass
+            self._job = None
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except Exception:
+                pass
+            self._tip = None
+
+    def _schedule(self, _e=None):
+        self._hide()
+        self._job = self.widget.after(self.delay, self._pop)
+
+    def _pop(self):
+        self._job = None
+        try:
+            if not self.widget.winfo_exists():
+                return
+            x = self.widget.winfo_rootx() + 12
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        except Exception:
+            return
+        self._tip = tk.Toplevel(self.widget)
+        self._tip.wm_overrideredirect(True)
+        self._tip.wm_geometry(f"+{x}+{y}")
+        tk.Label(self._tip, text=self.text, background="#fffbe6", foreground="#333333",
+                 relief="solid", borderwidth=1, font=("Segoe UI", 9), padx=6, pady=3).pack()
+
+
 class PDFEditor(tk.Tk):
     def __init__(self, path: Optional[str] = None):
         super().__init__()
@@ -529,6 +577,12 @@ class PDFEditor(tk.Tk):
         self.title(APP_NAME)
         self.geometry("1500x920")
         self.minsize(1000, 650)
+        self.configure(bg=APPBG)
+        try:
+            self.option_add("*Font", ("Segoe UI", 10))
+        except Exception:
+            pass
+        self._apply_theme()
         try:
             self.px = max(1.0, min(3.0, float(self.tk.call("tk", "scaling"))))
         except Exception:
@@ -570,6 +624,18 @@ class PDFEditor(tk.Tk):
         self.thumb_items: Dict[int, int] = {}
         self.thumb_pos: List[Tuple[int, int]] = []
         self.thumb_queue: List[int] = []
+        # v1.1 responsiveness state: coalesced hover, chunked search/replace,
+        # and chunked thumbnail-sidebar construction (generation-guarded).
+        self._hover_job = None
+        self._hover_xy = None
+        self._search_gen = 0
+        self._searching = False
+        self._search_next = 0
+        self._replace_gen = 0
+        self._thumb_gen = 0
+        self._thumb_next = 0
+        self._thumb_y = 10
+        self._thumb_h = 0
 
         # style state (defaults for new objects / mirrors of the selection)
         self.color = (0.0, 0.0, 0.0)
@@ -577,6 +643,7 @@ class PDFEditor(tk.Tk):
         self._loading = False
         self.tool_var = tk.StringVar(value="select")
         self.status_var = tk.StringVar(value="Open a PDF to begin (Ctrl+O).")
+        self.docinfo_var = tk.StringVar(value="No document open")
         self.page_var = tk.StringVar(value="0")
         self.total_var = tk.StringVar(value="/ 0")
         self.zoom_var = tk.StringVar(value="100%")
@@ -594,10 +661,27 @@ class PDFEditor(tk.Tk):
         self._build_body()
         self._bind_events()
         self.protocol("WM_DELETE_WINDOW", self.close_app)
+        self.after(60, self._draw_welcome)
         if path and os.path.exists(path):
             self.after(100, lambda: self.load_path(path))
 
     # ------------------------------------------------------------------ UI
+    def _apply_theme(self):
+        """Modern, consistent flat look across platforms (v1.1 visual refresh)."""
+        try:
+            st = ttk.Style(self)
+            if "clam" in st.theme_names():
+                st.theme_use("clam")
+            st.configure(".", background=APPBG, font=("Segoe UI", 10))
+            st.configure("TFrame", background=APPBG)
+            st.configure("TLabel", background=APPBG)
+            st.configure("TButton", padding=(10, 4))
+            st.configure("Toolbutton", padding=(7, 3))
+            st.configure("TRadiobutton", background=APPBG, padding=(6, 3))
+            st.configure("TCheckbutton", background=APPBG)
+        except Exception:
+            pass
+
     def _build_menu(self):
         m = tk.Menu(self)
 
@@ -649,45 +733,50 @@ class PDFEditor(tk.Tk):
     def _build_toolbar(self):
         top = ttk.Frame(self)
         top.pack(fill=tk.X, padx=6, pady=(6, 2))
-        B = lambda parent, t, c, w=None: ttk.Button(parent, text=t, command=c, width=w)
-        B(top, "Open", self.open_dialog, 6).pack(side=tk.LEFT, padx=1)
-        B(top, "Save", self.save, 6).pack(side=tk.LEFT, padx=1)
-        B(top, "Save As", self.save_as, 8).pack(side=tk.LEFT, padx=1)
+        def B(parent, t, c, w=None, tip=None):
+            b = ttk.Button(parent, text=t, command=c, width=w)
+            if tip:
+                ToolTip(b, tip)
+            return b
+        B(top, "Open", self.open_dialog, 6, tip="Open a PDF  (Ctrl+O)").pack(side=tk.LEFT, padx=1)
+        B(top, "Save", self.save, 6, tip="Save  (Ctrl+S) — the opened file is never overwritten").pack(side=tk.LEFT, padx=1)
+        B(top, "Save As", self.save_as, 8, tip="Save As…  (Ctrl+Shift+S)").pack(side=tk.LEFT, padx=1)
         ttk.Separator(top, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
-        B(top, "Undo", self.undo, 6).pack(side=tk.LEFT, padx=1)
-        B(top, "Redo", self.redo, 6).pack(side=tk.LEFT, padx=1)
+        B(top, "Undo", self.undo, 6, tip="Undo  (Ctrl+Z)").pack(side=tk.LEFT, padx=1)
+        B(top, "Redo", self.redo, 6, tip="Redo  (Ctrl+Y)").pack(side=tk.LEFT, padx=1)
         ttk.Separator(top, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
-        B(top, "◀", self.prev_page, 3).pack(side=tk.LEFT)
+        B(top, "◀", self.prev_page, 3, tip="Previous page  (PgUp)").pack(side=tk.LEFT)
         self.page_entry = ttk.Entry(top, textvariable=self.page_var, width=5, justify="center")
         self.page_entry.pack(side=tk.LEFT, padx=2)
         self.page_entry.bind("<Return>", lambda e: self.goto(self._int(self.page_var.get(), 1) - 1))
         ttk.Label(top, textvariable=self.total_var, width=6).pack(side=tk.LEFT)
-        B(top, "▶", self.next_page, 3).pack(side=tk.LEFT)
+        B(top, "▶", self.next_page, 3, tip="Next page  (PgDn)").pack(side=tk.LEFT)
         ttk.Separator(top, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
-        B(top, "−", lambda: self.set_zoom(self.zoom / 1.2), 3).pack(side=tk.LEFT)
+        B(top, "−", lambda: self.set_zoom(self.zoom / 1.2), 3, tip="Zoom out  (Ctrl+−)").pack(side=tk.LEFT)
         zc = ttk.Combobox(top, textvariable=self.zoom_var, width=6, justify="center",
                           values=["50%", "75%", "100%", "125%", "150%", "200%", "300%", "400%"])
         zc.pack(side=tk.LEFT, padx=2)
         zc.bind("<<ComboboxSelected>>", self._zoom_from_entry)
         zc.bind("<Return>", self._zoom_from_entry)
-        B(top, "+", lambda: self.set_zoom(self.zoom * 1.2), 3).pack(side=tk.LEFT)
-        B(top, "Fit W", self.fit_width, 6).pack(side=tk.LEFT, padx=(4, 1))
-        B(top, "Fit Page", self.fit_page, 8).pack(side=tk.LEFT, padx=1)
+        B(top, "+", lambda: self.set_zoom(self.zoom * 1.2), 3, tip="Zoom in  (Ctrl++)").pack(side=tk.LEFT)
+        B(top, "Fit W", self.fit_width, 6, tip="Fit width  (Ctrl+2)").pack(side=tk.LEFT, padx=(4, 1))
+        B(top, "Fit Page", self.fit_page, 8, tip="Fit page  (Ctrl+3)").pack(side=tk.LEFT, padx=1)
         ttk.Separator(top, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
         ttk.Label(top, text="Find:").pack(side=tk.LEFT)
         self.search_entry = ttk.Entry(top, textvariable=self.search_var, width=22)
         self.search_entry.pack(side=tk.LEFT, padx=3)
         self.search_entry.bind("<Return>", lambda e: self.find(True))
         self.search_entry.bind("<Shift-Return>", lambda e: self.find(False))
-        B(top, "▲", lambda: self.find(False), 3).pack(side=tk.LEFT)
-        B(top, "▼", lambda: self.find(True), 3).pack(side=tk.LEFT)
+        B(top, "▲", lambda: self.find(False), 3, tip="Find previous  (Shift+Enter)").pack(side=tk.LEFT)
+        B(top, "▼", lambda: self.find(True), 3, tip="Find next  (Enter / F3)").pack(side=tk.LEFT)
 
         tools = ttk.Frame(self)
         tools.pack(fill=tk.X, padx=6, pady=(0, 4))
         for key, label in TOOLS:
-            ttk.Radiobutton(tools, text=label, value=key, variable=self.tool_var,
-                            style="Toolbutton", command=lambda k=key: self.set_tool(k)
-                            ).pack(side=tk.LEFT, padx=1)
+            rb = ttk.Radiobutton(tools, text=label, value=key, variable=self.tool_var,
+                                 style="Toolbutton", command=lambda k=key: self.set_tool(k))
+            rb.pack(side=tk.LEFT, padx=1)
+            ToolTip(rb, HINTS.get(key, label))
         ttk.Separator(tools, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
         B(tools, "⟲ Rotate", lambda: self.rotate_page(-90)).pack(side=tk.LEFT, padx=1)
         B(tools, "Rotate ⟳", lambda: self.rotate_page(90)).pack(side=tk.LEFT, padx=1)
@@ -695,13 +784,17 @@ class PDFEditor(tk.Tk):
         B(tools, "Delete Page", self.delete_page).pack(side=tk.LEFT, padx=1)
 
     def _build_body(self):
-        ttk.Label(self, textvariable=self.status_var, anchor="w", relief=tk.SUNKEN
-                  ).pack(side=tk.BOTTOM, fill=tk.X)
+        bar = ttk.Frame(self, relief=tk.SUNKEN)
+        bar.pack(side=tk.BOTTOM, fill=tk.X)
+        ttk.Label(bar, textvariable=self.status_var, anchor="w").pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=6, pady=2)
+        ttk.Label(bar, textvariable=self.docinfo_var, anchor="e",
+                  foreground="#666666").pack(side=tk.RIGHT, padx=8)
         pw = ttk.Panedwindow(self, orient=tk.HORIZONTAL)
         pw.pack(fill=tk.BOTH, expand=True)
 
         side = ttk.Frame(pw, width=190)
-        self.thumb = tk.Canvas(side, background="#dedede", highlightthickness=0, width=180)
+        self.thumb = tk.Canvas(side, background="#e3e7ec", highlightthickness=0, width=180)
         tsb = ttk.Scrollbar(side, orient=tk.VERTICAL, command=self.thumb.yview)
         self.thumb.configure(yscrollcommand=tsb.set)
         self.thumb.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -751,13 +844,15 @@ class PDFEditor(tk.Tk):
         row = ttk.Frame(f)
         row.pack(fill=tk.X, padx=10, pady=2)
         ttk.Button(row, text="Colour", width=9, command=lambda: self.pick_color("color")).pack(side=tk.LEFT)
-        self.sw_color = tk.Label(row, width=4, bg=hex_color(self.color), relief=tk.SUNKEN)
+        self.sw_color = tk.Label(row, width=4, bg=hex_color(self.color), relief=tk.SUNKEN, cursor="hand2")
         self.sw_color.pack(side=tk.LEFT, padx=6)
+        self.sw_color.bind("<Button-1>", lambda e: self.pick_color("color"))
         row = ttk.Frame(f)
         row.pack(fill=tk.X, padx=10, pady=2)
         ttk.Button(row, text="Fill", width=9, command=lambda: self.pick_color("fill")).pack(side=tk.LEFT)
-        self.sw_fill = tk.Label(row, width=4, bg=hex_color(self.fill), relief=tk.SUNKEN)
+        self.sw_fill = tk.Label(row, width=4, bg=hex_color(self.fill), relief=tk.SUNKEN, cursor="hand2")
         self.sw_fill.pack(side=tk.LEFT, padx=6)
+        self.sw_fill.bind("<Button-1>", lambda e: self.pick_color("fill"))
         ttk.Checkbutton(row, text="On", variable=self.fill_on, command=self.on_style).pack(side=tk.LEFT)
 
         row = ttk.Frame(f)
@@ -818,6 +913,8 @@ class PDFEditor(tk.Tk):
         self.bind("<Escape>", self._escape)
         self.bind("<Prior>", g(self.prev_page))
         self.bind("<Next>", g(self.next_page))
+        self.bind("<Home>", g(lambda: self.doc and self.goto(0)))
+        self.bind("<End>", g(lambda: self.doc and self.goto(self.n_pages() - 1)))
         for key, (dx, dy) in {"Left": (-1, 0), "Right": (1, 0), "Up": (0, -1), "Down": (0, 1)}.items():
             self.bind(f"<{key}>", g(lambda dx=dx, dy=dy: self.nudge(dx, dy)))
             self.bind(f"<Shift-{key}>", g(lambda dx=dx, dy=dy: self.nudge(dx * 10, dy * 10)))
@@ -998,6 +1095,8 @@ class PDFEditor(tk.Tk):
         self.undo_stack.clear()
         self.redo_stack.clear()
         self.hits, self.hit_i, self.last_query = [], -1, ""
+        self._search_gen += 1
+        self._searching = False
         self.modified = False
         self.update_title()
         self.page_index = 0
@@ -1005,6 +1104,7 @@ class PDFEditor(tk.Tk):
         self.set_zoom(1.0, render=False)
         self.fit_width()
         self.set_status(f"Opened {os.path.basename(path)} - {self.n_pages()} page(s).")
+        self.docinfo_var.set(f"{os.path.basename(path)}  •  {self.n_pages()} page(s)")
 
     def open_bytes(self, data: bytes):
         self._drop_tmp()
@@ -1016,6 +1116,7 @@ class PDFEditor(tk.Tk):
         self.pdf_bytes = data
         self.doc = fitz.open(stream=data, filetype="pdf")
         self.total_var.set(f"/ {self.doc.page_count}")
+        self.docinfo_var.set(f"{self.doc.page_count} page(s)")
 
     def _drop_tmp(self):
         if self._tmp:
@@ -1026,6 +1127,33 @@ class PDFEditor(tk.Tk):
             self._tmp = None
 
     # ------------------------------------------------------------ rendering
+    def _draw_welcome(self):
+        """Friendly empty state shown before any PDF is opened (v1.1)."""
+        c = self.canvas
+        try:
+            if not c.winfo_exists():
+                return
+        except Exception:
+            return
+        c.delete("all")
+        w, h = max(c.winfo_width(), 300), max(c.winfo_height(), 200)
+        cx, cy = w // 2, h // 2
+        c.create_text(cx, cy - 48, text="Real-Time PDF Editor", fill="#dfe6ee",
+                      font=("Segoe UI", 22, "bold"))
+        c.create_text(cx, cy - 8, text="Open a PDF to begin  —  Ctrl+O", fill="#9fb4c8",
+                      font=("Segoe UI", 12))
+        c.create_text(cx, cy + 22,
+                      text="Edit text in place · draw · highlight · redact · your original file is never overwritten",
+                      fill="#7e93a8", font=("Segoe UI", 10))
+        c.create_text(cx, cy + 54, text=f"v{__version__}", fill="#66798c",
+                      font=("Segoe UI", 9))
+
+    def _after_resize(self):
+        if self.page_img:
+            self.place_page()
+        elif not self.doc:
+            self._draw_welcome()
+
     def render_doc_page(self, p):
         """Page with all edits applied - the same code path used for saving."""
         if not self.page_has_edits(p):
@@ -1051,13 +1179,21 @@ class PDFEditor(tk.Tk):
 
     def render(self):
         if not self.doc:
+            self._draw_welcome()
             return
         self.close_editor(True)
         try:
             page = self.render_doc_page(self.page_index)
             s = self.scale
+            # Show a busy cursor on very large renders so the app never *looks* frozen.
+            big = s * s * page.rect.width * page.rect.height > 9_000_000
+            if big:
+                self.config(cursor="watch")
+                self.update_idletasks()
             pix = page.get_pixmap(matrix=fitz.Matrix(s, s), alpha=False)
             self.page_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            if big:
+                self.config(cursor="")
         except Exception as ex:
             messagebox.showerror("Render error", f"{type(ex).__name__}: {ex}")
             return
@@ -1093,7 +1229,7 @@ class PDFEditor(tk.Tk):
     def on_resize(self, _e=None):
         if self._resize_job:
             self.after_cancel(self._resize_job)
-        self._resize_job = self.after(120, lambda: (self.place_page() if self.page_img else None))
+        self._resize_job = self.after(120, self._after_resize)
 
     # ---------------------------------------------------------- thumbnails
     def build_thumbs(self):
@@ -1102,25 +1238,48 @@ class PDFEditor(tk.Tk):
         self.thumb_refs.clear()
         self.thumb_items.clear()
         self.thumb_pos = []
+        self.thumb_queue = []
+        self._thumb_h = 0
+        self._thumb_gen += 1
+        gen = self._thumb_gen
         if not self.doc:
             return
-        y = 10
-        for p in range(self.n_pages()):
+        # v1.1 responsiveness: placeholders are created in small batches so that
+        # opening a 500-page PDF no longer freezes the sidebar for seconds.
+        self._thumb_next = 0
+        self._thumb_y = 10
+        self.after(0, lambda: self._thumb_build_step(gen))
+
+    def _thumb_build_step(self, gen):
+        if gen != self._thumb_gen or not self.doc:
+            return
+        t = self.thumb
+        end = min(self.n_pages(), self._thumb_next + 60)
+        for p in range(self._thumb_next, end):
             r = self.doc[p].rect
             h = max(20, int(THUMB_W * r.height / max(r.width, 1)))
+            y = self._thumb_y
             t.create_rectangle(10, y, THUMB_W + 10, y + h, fill="white", outline="#999", width=1,
                                tags=("thr", f"th{p}", f"thr{p}"))
             t.create_text(THUMB_W / 2 + 10, y + h + 11, text=str(p + 1), tags=f"th{p}")
             t.tag_bind(f"th{p}", "<Button-1>", lambda e, p=p: self.goto(p))
             self.thumb_pos.append((y, h))
-            y += h + 28
-        t.configure(scrollregion=(0, 0, THUMB_W + 20, y))
-        self.thumb_queue = list(range(self.n_pages()))
-        self.after(20, self._thumb_step)
+            self._thumb_y = y + h + 28
+        self._thumb_next = end
+        self._thumb_h = self._thumb_y
+        t.configure(scrollregion=(0, 0, THUMB_W + 20, self._thumb_y))
+        if end < self.n_pages():
+            self.after(0, lambda: self._thumb_build_step(gen))
+            return
+        # Nearest pages first, so the page you're viewing fills in immediately.
+        self.thumb_queue = sorted(range(self.n_pages()), key=lambda p: abs(p - self.page_index))
+        self.after(10, lambda: self._thumb_step(gen))
         self.mark_thumb()
 
-    def _thumb_step(self):
-        if not self.thumb_queue or not self.doc:
+    def _thumb_step(self, gen=None):
+        if gen is None:
+            gen = self._thumb_gen
+        if gen != self._thumb_gen or not self.thumb_queue or not self.doc:
             return
         p = self.thumb_queue.pop(0)
         try:
@@ -1131,7 +1290,7 @@ class PDFEditor(tk.Tk):
                 self.update_thumb(p, Image.frombytes("RGB", (pix.width, pix.height), pix.samples))
         except Exception:
             pass
-        self.after(4, self._thumb_step)
+        self.after(4, lambda: self._thumb_step(gen))
 
     def update_thumb(self, p, img: Image.Image):
         if p >= len(self.thumb_pos):
@@ -1147,12 +1306,15 @@ class PDFEditor(tk.Tk):
         self.mark_thumb()
 
     def mark_thumb(self):
-        self.thumb.itemconfigure("thr", outline="#999", width=1)
-        self.thumb.itemconfigure(f"thr{self.page_index}", outline="#1677ff", width=3)
-        self.thumb.tag_raise(f"thr{self.page_index}")
+        try:
+            self.thumb.itemconfigure("thr", outline="#999", width=1)
+            self.thumb.itemconfigure(f"thr{self.page_index}", outline="#1677ff", width=3)
+            self.thumb.tag_raise(f"thr{self.page_index}")
+        except Exception:
+            pass  # placeholder for this page may not exist yet (chunked build)
         if self.page_index < len(self.thumb_pos):
             y, h = self.thumb_pos[self.page_index]
-            tot = max(1, self.thumb.bbox("all")[3]) if self.thumb.bbox("all") else 1
+            tot = max(1, getattr(self, "_thumb_h", 0))  # cached — no O(n) bbox("all") scan
             v0, v1 = self.thumb.yview()
             if y / tot < v0 or (y + h) / tot > v1:
                 self.thumb.yview_moveto(max(0, (y - 10) / tot))
@@ -1170,6 +1332,8 @@ class PDFEditor(tk.Tk):
         self.sel_span = self.sel_obj = None
         self.page_var.set(str(p + 1))
         self.mark_thumb()
+        if len(self.thumb_queue) > 20:  # keep rendering nearest-to-view thumbs first
+            self.thumb_queue.sort(key=lambda q: abs(q - p))
         self.render()
         self.canvas.yview_moveto(0)
         if not self.editable():
@@ -1528,8 +1692,30 @@ class PDFEditor(tk.Tk):
                 self.start_editor(o, "text")
 
     def on_move(self, e):
+        # v1.1 responsiveness: hit-testing on *every* <Motion> event is expensive on
+        # dense pages, so coalesce motion events to one hover check every ~25 ms.
         if self.drag or not self.doc:
             return
+        self._hover_xy = (e.x, e.y)
+        if self._hover_job:
+            return
+        self._hover_job = self.after(25, self._hover_tick)
+
+    def _hover_tick(self):
+        self._hover_job = None
+        if self._hover_xy is None or self.drag or not self.doc:
+            return
+        x, y = self._hover_xy
+        self._hover_xy = None
+
+        class _E:
+            pass
+
+        ev = _E()
+        ev.x, ev.y = x, y
+        self._hover_body(ev)
+
+    def _hover_body(self, e):
         self.canvas.delete("hov")
         if self.tool_var.get() != "select":
             return
@@ -1898,16 +2084,49 @@ class PDFEditor(tk.Tk):
         q = self.search_var.get().strip()
         if not q:
             return
+        if self._searching and q == self.last_query:
+            return  # first search still running — it will jump to the first hit
         if q != self.last_query:
             self.last_query = q
-            self.hits = [(p, r) for p in range(self.n_pages()) for r in self.doc[p].search_for(q)]
+            self.hits = []
             self.hit_i = -1
-            if self.hits:  # start from the current page
-                self.hit_i = next((i for i, (p, _) in enumerate(self.hits) if p >= self.page_index), 0) - \
-                             (1 if forward else -1)
+            self._search_gen += 1
+            gen = self._search_gen
+            self._searching = True
+            self._search_next = 0
+            self.config(cursor="watch")
+            self.set_status(f'Searching for "{q}"…')
+            self.after(0, lambda: self._find_step(gen, q, forward))
+            return
+        self._find_advance(forward)
+
+    def _find_step(self, gen, q, forward):
+        """Chunked search (v1.1): scan a few pages per tick so large PDFs stay responsive."""
+        if gen != self._search_gen or not self.doc:
+            self._searching = False
+            return
+        end = min(self.n_pages(), self._search_next + 8)
+        for p in range(self._search_next, end):
+            for r in self.doc[p].search_for(q):
+                self.hits.append((p, r))
+        self._search_next = end
+        if end < self.n_pages():
+            self.set_status(f'Searching for "{q}"… page {end} of {self.n_pages()}')
+            self.after(5, lambda: self._find_step(gen, q, forward))
+            return
+        self._searching = False
+        self.config(cursor="")
         if not self.hits:
             self.set_status(f'"{q}" not found.')
             self.draw_overlay()
+            return
+        if self.hits:  # start from the current page
+            self.hit_i = next((i for i, (p, _) in enumerate(self.hits) if p >= self.page_index), 0) - \
+                         (1 if forward else -1)
+        self._find_advance(forward)
+
+    def _find_advance(self, forward):
+        if not self.hits:
             return
         self.hit_i = (self.hit_i + (1 if forward else -1)) % len(self.hits)
         p, r = self.hits[self.hit_i]
@@ -1919,7 +2138,7 @@ class PDFEditor(tk.Tk):
         sr = self.canvas.cget("scrollregion").split()
         if len(sr) == 4:
             self.canvas.yview_moveto(max(0, (cy - self.canvas.winfo_height() / 3) / max(1, float(sr[3]))))
-        self.set_status(f'Match {self.hit_i + 1} of {len(self.hits)} for "{q}" (page {p + 1}).')
+        self.set_status(f'Match {self.hit_i + 1} of {len(self.hits)} for "{self.last_query}" (page {p + 1}).')
 
     def find_replace(self):
         if not self.doc:
@@ -1931,22 +2150,39 @@ class PDFEditor(tk.Tk):
         if rep is None:
             return
         pat = re.compile(re.escape(q), re.I)
-        snap, n = self.snapshot(), 0
+        snap = self.snapshot()
+        self._replace_gen += 1
+        gen = self._replace_gen
+        state = {"p": 0, "n": 0}
         self.config(cursor="watch")
-        self.update_idletasks()
-        for p in range(self.n_pages()):
-            for s in self.spans_for(p):
-                if pat.search(s.text):
-                    s.text = pat.sub(lambda _m: rep, s.text)
-                    s.edited = True
-                    w = self.engine.text_len(s.family, s.bold, s.italic, s.size, s.text)
-                    s.rect = fitz.Rect(s.rect.x0, s.rect.y0, s.rect.x0 + max(w, 4), s.rect.y1)
-                    n += 1
-        self.config(cursor="")
-        if n:
-            self._push(snap)
-            self.changed()
-        self.set_status(f"Replaced text in {n} run(s).")
+        self.set_status("Replacing…")
+
+        def step():
+            # Chunked replace (v1.1): a few pages per tick keeps the UI alive.
+            if gen != self._replace_gen or not self.doc:
+                self.config(cursor="")
+                return
+            end = min(self.n_pages(), state["p"] + 10)
+            for p in range(state["p"], end):
+                for s in self.spans_for(p):
+                    if pat.search(s.text):
+                        s.text = pat.sub(lambda _m: rep, s.text)
+                        s.edited = True
+                        w = self.engine.text_len(s.family, s.bold, s.italic, s.size, s.text)
+                        s.rect = fitz.Rect(s.rect.x0, s.rect.y0, s.rect.x0 + max(w, 4), s.rect.y1)
+                        state["n"] += 1
+            state["p"] = end
+            if end < self.n_pages():
+                self.set_status(f'Replacing… page {end} of {self.n_pages()} ({state["n"]} so far)')
+                self.after(5, step)
+                return
+            self.config(cursor="")
+            if state["n"]:
+                self._push(snap)
+                self.changed()
+            self.set_status(f'Replaced text in {state["n"]} run(s).')
+
+        self.after(0, step)
 
     # ------------------------------------------------------------ page ops
     def _page_op(self, fn, new_page=None, label="Page operation"):
@@ -1967,6 +2203,8 @@ class PDFEditor(tk.Tk):
         self.spans, self.objs = {}, []
         self.sel_span = self.sel_obj = None
         self.hits, self.hit_i, self.last_query = [], -1, ""
+        self._search_gen += 1
+        self._searching = False
         self.version += 1
         self.modified = True
         self.update_title()

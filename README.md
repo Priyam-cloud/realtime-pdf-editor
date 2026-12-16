@@ -14,8 +14,7 @@
 
 </div>
 
-> 📸 **Screenshot:** Add a screenshot of the editor (page + thumbnails + inspector) here —
-> drop it in `docs/screenshots/` and link it in this spot.
+> 📸 **Screenshot:** ![Pdf Editor](docs/APPUI.png)
 
 ---
 
